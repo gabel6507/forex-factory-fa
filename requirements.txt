@@ -3,3 +3,4 @@ Pillow
 arabic-reshaper
 python-bidi
 jdatetime
+google-genai
