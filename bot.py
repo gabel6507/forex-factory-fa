@@ -3,7 +3,6 @@ import re
 import json
 import time
 import logging
-import subprocess
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from io import BytesIO
@@ -13,38 +12,79 @@ import jdatetime
 import arabic_reshaper
 from bidi.algorithm import get_display
 from PIL import Image, ImageDraw, ImageFont
-from fontTools.ttLib import TTFont
 from google import genai
+
 
 # =========================================================
 # Forex Factory_Fa | Persian Daily Economic Calendar
 # =========================================================
 
 TEHRAN = ZoneInfo("Asia/Tehran")
+
 CALENDAR_URL = "https://showmytrades.com/api/public/calendar/v1"
 GEMINI_MODEL = "gemini-3.8-flash"
 
+# ---------------------------------------------------------
+# Vazirmatn fonts - required
+# ---------------------------------------------------------
+
+FONT_REGULAR_PATH = "fonts/Vazirmatn-Regular.ttf"
+FONT_BOLD_PATH = "fonts/Vazirmatn-Bold.ttf"
+
+
+def load_font(path, size):
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"Required font not found: {path}. "
+            "Check the GitHub Actions font download step."
+        )
+
+    try:
+        return ImageFont.truetype(path, size)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not load font {path}: {exc}"
+        ) from exc
+
+
+# ---------------------------------------------------------
+# Image dimensions
+# ---------------------------------------------------------
+
 IMAGE_WIDTH = 2400
+
 MARGIN_X = 70
 TABLE_WIDTH = IMAGE_WIDTH - 2 * MARGIN_X
+
 HEADER_HEIGHT = 440
 TABLE_HEADER_HEIGHT = 86
 ROW_HEIGHT = 112
 FOOTER_HEIGHT = 105
 
-# Premium navy / slate / gold palette
+
+# ---------------------------------------------------------
+# Colors
+# ---------------------------------------------------------
+
 BG_TOP = "#071525"
 BG_BOTTOM = "#101F30"
+
 PANEL = "#14283B"
 PANEL_ALT = "#1A3045"
+
 TABLE_HEAD = "#203B55"
+
 ROW_A = "#15293C"
 ROW_B = "#1B3247"
+
 WHITE = "#F4F7FA"
 MUTED = "#AFC0CE"
+
 GOLD = "#E8BD62"
 GOLD_DARK = "#9B7430"
+
 GRID = "#38536A"
+
 
 IMPACT_COLORS = {
     "high": "#D94D55",
@@ -60,8 +100,12 @@ IMPACT_FA = {
     "holiday": "تعطیلی",
 }
 
-# From right to left:
-# time, currency, impact, event, actual, forecast, previous
+
+# ---------------------------------------------------------
+# Table columns
+# From right to left
+# ---------------------------------------------------------
+
 COLUMNS = [
     ("time", "زمان ایران", 220),
     ("currency", "ارز", 180),
@@ -73,6 +117,11 @@ COLUMNS = [
 ]
 
 assert sum(width for _, _, width in COLUMNS) == TABLE_WIDTH
+
+
+# ---------------------------------------------------------
+# Logging and secrets
+# ---------------------------------------------------------
 
 logging.basicConfig(
     level=logging.INFO,
@@ -86,7 +135,8 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 def require_secrets():
     missing = [
-        name for name, value in (
+        name
+        for name, value in (
             ("GEMINI_API_KEY", GEMINI_API_KEY),
             ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
             ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
@@ -100,129 +150,25 @@ def require_secrets():
         )
 
 
-# ------------------------------ Fonts and RTL ------------------------------
+# ---------------------------------------------------------
+# Load Vazirmatn fonts
+# ---------------------------------------------------------
 
-def font_has_persian_glyphs(path):
-    """Check that the font contains Persian-specific characters."""
-    required = set("پچژگکی")
+FONT_TITLE = load_font(FONT_BOLD_PATH, 68)
+FONT_BRAND = load_font(FONT_BOLD_PATH, 29)
+FONT_DATE = load_font(FONT_BOLD_PATH, 42)
+FONT_GREGORIAN = load_font(FONT_REGULAR_PATH, 25)
 
-    try:
-        tt = TTFont(path, lazy=True)
-        cmap = {}
+FONT_HEAD = load_font(FONT_BOLD_PATH, 30)
+FONT_CELL = load_font(FONT_BOLD_PATH, 29)
+FONT_SMALL = load_font(FONT_REGULAR_PATH, 22)
 
-        for table in tt["cmap"].tables:
-            cmap.update(table.cmap)
-
-        tt.close()
-
-        return all(ord(char) in cmap for char in required)
-
-    except Exception as exc:
-        logging.warning(
-            "Could not inspect font %s: %s",
-            path,
-            exc
-        )
-        return False
+logging.info("Using font: Vazirmatn Regular and Bold")
 
 
-def find_font_path(bold=False):
-    """
-    Find a font with real Persian glyphs.
-    Never silently fall back to a broken font.
-    """
-
-    candidates = []
-
-    if bold:
-        candidates.extend([
-            "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        ])
-    else:
-        candidates.extend([
-            "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-            "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ])
-
-    # Find fonts supporting Persian through fontconfig.
-    try:
-        result = subprocess.run(
-            [
-                "fc-list",
-                "--format",
-                "%{file}\n",
-                ":lang=fa"
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-
-        candidates.extend(
-            line.strip()
-            for line in result.stdout.splitlines()
-            if line.strip()
-        )
-
-    except Exception as exc:
-        logging.warning(
-            "fontconfig lookup failed: %s",
-            exc
-        )
-
-    seen = set()
-
-    for path in candidates:
-
-        if path in seen or not os.path.isfile(path):
-            continue
-
-        seen.add(path)
-
-        if not font_has_persian_glyphs(path):
-            continue
-
-        try:
-            ImageFont.truetype(path, 24)
-            logging.info("Using Persian font: %s", path)
-            return path
-
-        except Exception as exc:
-            logging.warning(
-                "Cannot load font %s: %s",
-                path,
-                exc
-            )
-
-    raise RuntimeError(
-        "No installed font contains all Persian letters "
-        "پ چ ژ گ ک ی. Check GitHub Actions font installation."
-    )
-
-
-FONT_REGULAR = find_font_path(False)
-FONT_BOLD = find_font_path(True)
-
-
-def font(size, bold=False):
-    return ImageFont.truetype(
-        FONT_BOLD if bold else FONT_REGULAR,
-        size
-    )
-
-
-FONT_TITLE = font(68, True)
-FONT_BRAND = font(29, True)
-FONT_DATE = font(42, True)
-FONT_GREGORIAN = font(25)
-FONT_HEAD = font(30, True)
-FONT_CELL = font(29, True)
-FONT_SMALL = font(22)
-
+# ---------------------------------------------------------
+# Persian text helpers
+# ---------------------------------------------------------
 
 def rtl(value):
     text = str(value if value is not None else "")
@@ -246,11 +192,7 @@ def draw_centered(
     fill,
     direction="rtl"
 ):
-    rendered = (
-        rtl(value)
-        if direction == "rtl"
-        else str(value)
-    )
+    rendered = rtl(value) if direction == "rtl" else str(value)
 
     box = draw.textbbox(
         (0, 0),
@@ -273,7 +215,6 @@ def draw_centered(
 
 
 def wrap_text(value, font_obj, max_width, max_lines=2):
-
     words = str(value or "").split()
 
     if not words:
@@ -283,12 +224,10 @@ def wrap_text(value, font_obj, max_width, max_lines=2):
     current = ""
 
     for word in words:
-
         candidate = f"{current} {word}".strip()
 
         if font_obj.getlength(rtl(candidate)) <= max_width:
             current = candidate
-
         else:
             if current:
                 lines.append(current)
@@ -299,8 +238,8 @@ def wrap_text(value, font_obj, max_width, max_lines=2):
         lines.append(current)
 
     if len(lines) > max_lines:
-
         lines = lines[:max_lines]
+
         last = lines[-1]
 
         while (
@@ -318,7 +257,9 @@ def wrap_text(value, font_obj, max_width, max_lines=2):
     return lines
 
 
-# ------------------------------ Calendar data ------------------------------
+# ---------------------------------------------------------
+# Calendar data
+# ---------------------------------------------------------
 
 def get_today_events():
 
@@ -329,7 +270,7 @@ def get_today_events():
         params={
             "days": 2,
             "impact": "all",
-            "format": "json"
+            "format": "json",
         },
         timeout=40,
         headers={
@@ -359,20 +300,16 @@ def get_today_events():
             continue
 
         try:
-            local_dt = (
-                datetime.fromtimestamp(
-                    int(timestamp),
-                    timezone.utc
-                ).astimezone(TEHRAN)
-            )
+            local_dt = datetime.fromtimestamp(
+                int(timestamp),
+                timezone.utc
+            ).astimezone(TEHRAN)
 
         except (TypeError, ValueError, OSError):
-
             logging.warning(
                 "Skipping event with invalid timestamp: %r",
                 timestamp
             )
-
             continue
 
         if local_dt.date() == today:
@@ -397,7 +334,9 @@ def get_today_events():
     return todays_events
 
 
-# ------------------------------ Gemini translation ------------------------------
+# ---------------------------------------------------------
+# Gemini translation
+# ---------------------------------------------------------
 
 def translate_events(events):
 
@@ -448,10 +387,7 @@ def translate_events(events):
 
             parsed = json.loads(raw)
 
-            translations = parsed.get(
-                "translations",
-                []
-            )
+            translations = parsed.get("translations", [])
 
             if (
                 not isinstance(translations, list)
@@ -461,23 +397,16 @@ def translate_events(events):
                     "Gemini returned a different number of translations"
                 )
 
-            for event, translated in zip(
-                events,
-                translations
-            ):
+            for event, translated in zip(events, translations):
 
-                translated = str(
-                    translated or ""
-                ).strip()
+                translated = str(translated or "").strip()
 
                 event["title_fa"] = (
                     translated
                     or str(event.get("title") or "")
                 )
 
-            logging.info(
-                "Gemini translation completed"
-            )
+            logging.info("Gemini translation completed")
 
             return events
 
@@ -497,14 +426,14 @@ def translate_events(events):
     )
 
     for event in events:
-        event["title_fa"] = str(
-            event.get("title") or ""
-        )
+        event["title_fa"] = str(event.get("title") or "")
 
     return events
 
 
-# ------------------------------ Persian date ------------------------------
+# ---------------------------------------------------------
+# Persian date
+# ---------------------------------------------------------
 
 PERSIAN_WEEKDAYS = [
     "دوشنبه",
@@ -513,7 +442,7 @@ PERSIAN_WEEKDAYS = [
     "پنجشنبه",
     "جمعه",
     "شنبه",
-    "یکشنبه"
+    "یکشنبه",
 ]
 
 PERSIAN_MONTHS = [
@@ -528,7 +457,7 @@ PERSIAN_MONTHS = [
     "آذر",
     "دی",
     "بهمن",
-    "اسفند"
+    "اسفند",
 ]
 
 
@@ -556,7 +485,9 @@ def get_persian_date():
     return jalali_text, gregorian_text
 
 
-# ------------------------------ Drawing helpers ------------------------------
+# ---------------------------------------------------------
+# Drawing helpers
+# ---------------------------------------------------------
 
 def draw_gradient_background(image):
 
@@ -570,10 +501,7 @@ def draw_gradient_background(image):
         t = y / max(image.height - 1, 1)
 
         color = tuple(
-            int(
-                top[i] * (1 - t)
-                + bottom[i] * t
-            )
+            int(top[i] * (1 - t) + bottom[i] * t)
             for i in range(3)
         )
 
@@ -582,6 +510,10 @@ def draw_gradient_background(image):
             fill=color
         )
 
+
+# ---------------------------------------------------------
+# Draw calendar image
+# ---------------------------------------------------------
 
 def draw_calendar_image(events):
 
@@ -606,7 +538,8 @@ def draw_calendar_image(events):
 
     draw = ImageDraw.Draw(image)
 
-    # Top identity panel
+    # Header panel
+
     draw.rounded_rectangle(
         (
             MARGIN_X,
@@ -676,9 +609,11 @@ def draw_calendar_image(events):
         direction="ltr"
     )
 
-    # Table frame and header
+    # Table
+
     table_left = MARGIN_X
     table_right = IMAGE_WIDTH - MARGIN_X
+
     table_top = HEADER_HEIGHT
 
     table_bottom = (
@@ -729,10 +664,7 @@ def draw_calendar_image(events):
 
         x_left = x_right - width
 
-        positions[key] = (
-            x_left,
-            x_right
-        )
+        positions[key] = (x_left, x_right)
 
         draw_centered(
             draw,
@@ -775,6 +707,8 @@ def draw_calendar_image(events):
             WHITE
         )
 
+    # Event rows
+
     for index, event in enumerate(events):
 
         row_bottom = row_top + ROW_HEIGHT
@@ -807,6 +741,7 @@ def draw_calendar_image(events):
         )
 
         # Time
+
         x1, x2 = positions["time"]
 
         draw_centered(
@@ -821,7 +756,8 @@ def draw_calendar_image(events):
             direction="ltr"
         )
 
-        # Currency chip
+        # Currency
+
         x1, x2 = positions["currency"]
 
         currency = str(
@@ -853,7 +789,8 @@ def draw_calendar_image(events):
             direction="ltr"
         )
 
-        # Impact pill
+        # Impact
+
         x1, x2 = positions["impact"]
 
         impact = str(
@@ -888,6 +825,7 @@ def draw_calendar_image(events):
         )
 
         # Event title
+
         x1, x2 = positions["title"]
 
         title = (
@@ -940,12 +878,9 @@ def draw_calendar_image(events):
                 WHITE
             )
 
-        # Actual / forecast / previous values
-        for key in (
-            "actual",
-            "forecast",
-            "previous"
-        ):
+        # Actual / forecast / previous
+
+        for key in ("actual", "forecast", "previous"):
 
             x1, x2 = positions[key]
 
@@ -972,10 +907,8 @@ def draw_calendar_image(events):
         row_top = row_bottom
 
     # Footer
-    footer_y = (
-        table_bottom
-        + FOOTER_HEIGHT // 2
-    )
+
+    footer_y = table_bottom + FOOTER_HEIGHT // 2
 
     draw.line(
         (
@@ -993,8 +926,8 @@ def draw_calendar_image(events):
         (IMAGE_WIDTH // 2, footer_y),
         (
             f"تعداد رویدادها: "
-            f"{persian_digits(len(events))}   "
-            f"|   منبع داده: ShowMyTrades"
+            f"{persian_digits(len(events))}"
+            f"   |   منبع داده: ShowMyTrades"
         ),
         FONT_SMALL,
         MUTED
@@ -1013,13 +946,13 @@ def draw_calendar_image(events):
     return output
 
 
-# ------------------------------ Telegram ------------------------------
+# ---------------------------------------------------------
+# Telegram
+# ---------------------------------------------------------
 
 def send_to_telegram(image_file):
 
-    logging.info(
-        "Sending daily calendar to Telegram..."
-    )
+    logging.info("Sending daily calendar to Telegram...")
 
     url = (
         f"https://api.telegram.org/"
@@ -1044,7 +977,7 @@ def send_to_telegram(image_file):
                 "image/png"
             )
         },
-        timeout=90,
+        timeout=90
     )
 
     response.raise_for_status()
@@ -1056,12 +989,12 @@ def send_to_telegram(image_file):
             f"Telegram API error: {result}"
         )
 
-    logging.info(
-        "Telegram message sent successfully"
-    )
+    logging.info("Telegram message sent successfully")
 
 
-# ------------------------------ Main ------------------------------
+# ---------------------------------------------------------
+# Main
+# ---------------------------------------------------------
 
 def main():
 
