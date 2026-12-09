@@ -1,96 +1,93 @@
-import os
-import re
-import json
-import time
-import logging
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
-from io import BytesIO
+        positions[key] = (x_left, x_right)
+        draw_centered(draw, ((x_left + x_right) // 2, table_top + TABLE_HEADER_HEIGHT // 2), label, FONT_HEAD, GOLD)
+        if x_left > table_left:
+            draw.line((x_left, table_top + 12, x_left, table_bottom - 8), fill=GRID, width=1)
+        x_right = x_left
 
-import requests
-import jdatetime
-import arabic_reshaper
-from bidi.algorithm import get_display
-from PIL import Image, ImageDraw, ImageFont
-from google import genai
+    row_top = table_top + TABLE_HEADER_HEIGHT
+    if not events:
+        draw_centered(draw, (IMAGE_WIDTH // 2, row_top + ROW_HEIGHT // 2), "برای امروز رویداد اقتصادی ثبت نشده است", FONT_CELL, WHITE)
 
-# =========================================================
-# Forex Factory_Fa | Persian Daily Economic Calendar
-# =========================================================
+    for index, event in enumerate(events):
+        row_bottom = row_top + ROW_HEIGHT
+        row_color = ROW_A if index % 2 == 0 else ROW_B
+        draw.rectangle((table_left + 2, row_top, table_right - 2, row_bottom), fill=row_color)
+        draw.line((table_left + 8, row_bottom, table_right - 8, row_bottom), fill=GRID, width=1)
 
-TEHRAN = ZoneInfo("Asia/Tehran")
-CALENDAR_URL = "https://showmytrades.com/api/public/calendar/v1"
-GEMINI_MODEL = "gemini-3.8-flash"
+        # Time
+        x1, x2 = positions["time"]
+        draw_centered(draw, ((x1 + x2) // 2, row_top + ROW_HEIGHT // 2), event.get("local_time", "--:--"), FONT_CELL, WHITE, direction="ltr")
 
-IMAGE_WIDTH = 2400
-MARGIN_X = 70
-TABLE_WIDTH = IMAGE_WIDTH - 2 * MARGIN_X
-HEADER_HEIGHT = 440
-TABLE_HEADER_HEIGHT = 86
-ROW_HEIGHT = 112
-FOOTER_HEIGHT = 105
+        # Currency chip
+        x1, x2 = positions["currency"]
+        currency = str(event.get("currency") or "—").upper()
+        draw.rounded_rectangle((x1 + 28, row_top + 31, x2 - 28, row_top + 81), radius=12, fill="#304B63", outline="#58748B", width=1)
+        draw_centered(draw, ((x1 + x2) // 2, row_top + ROW_HEIGHT // 2), currency, FONT_CELL, WHITE, direction="ltr")
 
-# Premium navy / slate / gold palette
-BG_TOP = "#071525"
-BG_BOTTOM = "#101F30"
-PANEL = "#14283B"
-PANEL_ALT = "#1A3045"
-TABLE_HEAD = "#203B55"
-ROW_A = "#15293C"
-ROW_B = "#1B3247"
-WHITE = "#F4F7FA"
-MUTED = "#AFC0CE"
-GOLD = "#E8BD62"
-GOLD_DARK = "#9B7430"
-GRID = "#38536A"
+        # Impact pill
+        x1, x2 = positions["impact"]
+        impact = str(event.get("impact") or "low").lower()
+        impact_color = IMPACT_COLORS.get(impact, IMPACT_COLORS["low"])
+        draw.rounded_rectangle((x1 + 24, row_top + 31, x2 - 24, row_top + 81), radius=12, fill=impact_color)
+        draw_centered(draw, ((x1 + x2) // 2, row_top + ROW_HEIGHT // 2), IMPACT_FA.get(impact, "کم"), FONT_CELL, WHITE)
 
-IMPACT_COLORS = {
-    "high": "#D94D55",
-    "medium": "#D98B3D",
-    "low": "#B99A43",
-    "holiday": "#637D91",
-}
-IMPACT_FA = {
-    "high": "زیاد",
-    "medium": "متوسط",
-    "low": "کم",
-    "holiday": "تعطیلی",
-}
+        # Event title
+        x1, x2 = positions["title"]
+        title = event.get("title_fa") or event.get("title") or "—"
+        lines = wrap_text(title, FONT_CELL, x2 - x1 - 52, max_lines=2)
+        if len(lines) == 1:
+            draw_centered(draw, ((x1 + x2) // 2, row_top + ROW_HEIGHT // 2), lines[0], FONT_CELL, WHITE)
+        else:
+            draw_centered(draw, ((x1 + x2) // 2, row_top + 39), lines[0], FONT_CELL, WHITE)
+            draw_centered(draw, ((x1 + x2) // 2, row_top + 78), lines[1], FONT_CELL, WHITE)
 
-# From right to left: time, currency, impact, event, actual, forecast, previous
-COLUMNS = [
-    ("time", "زمان ایران", 220),
-    ("currency", "ارز", 180),
-    ("impact", "اهمیت", 190),
-    ("title", "رویداد اقتصادی", 1040),
-    ("actual", "واقعی", 210),
-    ("forecast", "پیش‌بینی", 210),
-    ("previous", "قبلی", 210),
-]
-assert sum(width for _, _, width in COLUMNS) == TABLE_WIDTH
+        # Actual / forecast / previous values (keep numbers readable LTR)
+        for key in ("actual", "forecast", "previous"):
+            x1, x2 = positions[key]
+            value = event.get(key)
+            value = "—" if value in (None, "") else str(value)
+            draw_centered(draw, ((x1 + x2) // 2, row_top + ROW_HEIGHT // 2), value, FONT_CELL, WHITE, direction="ltr")
+        row_top = row_bottom
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
+    # Footer
+    footer_y = table_bottom + FOOTER_HEIGHT // 2
+    draw.line((MARGIN_X + 20, table_bottom + 25, IMAGE_WIDTH - MARGIN_X - 20, table_bottom + 25), fill=GOLD_DARK, width=2)
+    draw_centered(draw, (IMAGE_WIDTH // 2, footer_y), f"تعداد رویدادها: {persian_digits(len(events))}   |   منبع داده: ShowMyTrades", FONT_SMALL, MUTED)
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    output.seek(0)
+    return output
 
 
-def require_secrets():
-    missing = [
-        name for name, value in (
-            ("GEMINI_API_KEY", GEMINI_API_KEY),
-            ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
-            ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
-        ) if not value
-    ]
-    if missing:
-        raise RuntimeError("Missing GitHub secret(s): " + ", ".join(missing))
+# ------------------------------ Telegram ------------------------------
+def send_to_telegram(image_file):
+    logging.info("Sending daily calendar to Telegram...")
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    caption = "تقویم اقتصادی روزانه فارکس | Forex Factory_Fa\nترجمه فارسی رویدادها | ساعت رسمی تهران"
+    response = requests.post(
+        url,
+        data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
+        files={"photo": ("forex_factory_fa.png", image_file, "image/png")},
+        timeout=90,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error: {result}")
+    logging.info("Telegram message sent successfully")
 
 
-# ------------------------------ Fonts and RTL ------------------------------
+def main():
+    require_secrets()
+    logging.info("Forex Factory_Fa daily bot started")
+    events = get_today_events()
+    if events:
+        events = translate_events(events)
+    image_file = draw_calendar_image(events)
+    send_to_telegram(image_file)
+    logging.info("Forex Factory_Fa daily bot completed")
 
-def find_font_path(bold=False):
+
+if __name__ == "__main__":
+    main()
