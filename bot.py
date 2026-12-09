@@ -1,96 +1,100 @@
-import os
-import re
-import json
-import time
-import logging
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
-from io import BytesIO
+"""
+Forex Factory_Fa | تقویم اقتصادی روزانه فارسی
 
-import requests
-import jdatetime
+- دریافت رویدادهای امروز (به وقت تهران)
+- ترجمه عنوان رویدادها با Gemini
+- ساخت تصویر با طراحی روشن (مثل نمونه‌ی مرجع)
+- ارسال به تلگرام
+
+اجرای آزمایشی بدون تلگرام و بدون API:
+    python forex_factory_fa.py --demo --preview out.png
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import random
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
+from io import BytesIO
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
 import arabic_reshaper
+import jdatetime
+import requests
 from bidi.algorithm import get_display
 from PIL import Image, ImageDraw, ImageFont
-from google import genai
-
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # =========================================================
-# Forex Factory_Fa | Persian Daily Economic Calendar
+# تنظیمات
 # =========================================================
 
 TEHRAN = ZoneInfo("Asia/Tehran")
 
 CALENDAR_URL = "https://showmytrades.com/api/public/calendar/v1"
-GEMINI_MODEL = "gemini-3.8-flash"
-
-# ---------------------------------------------------------
-# Vazirmatn fonts - required
-# ---------------------------------------------------------
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 FONT_REGULAR_PATH = "fonts/Vazirmatn-Regular.ttf"
 FONT_BOLD_PATH = "fonts/Vazirmatn-Bold.ttf"
 
+# لوگوی اختیاری (PNG شفاف). اگر نبود، نام برند به صورت متن چاپ می‌شود.
+LOGO_PATH = "assets/logo.png"
 
-def load_font(path, size):
-    if not os.path.isfile(path):
-        raise FileNotFoundError(
-            f"Required font not found: {path}. "
-            "Check the GitHub Actions font download step."
-        )
+# پرچم‌ها یک‌بار دانلود و در این پوشه ذخیره می‌شوند
+FLAGS_DIR = Path("flags")
+FLAG_URL = "https://flagcdn.com/w160/{code}.png"
 
-    try:
-        return ImageFont.truetype(path, size)
-    except Exception as exc:
-        raise RuntimeError(
-            f"Could not load font {path}: {exc}"
-        ) from exc
+BRAND_TEXT = "FOREX FACTORY | FA"
+DATA_SOURCE = "ShowMyTrades"
 
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# ---------------------------------------------------------
-# Image dimensions
-# ---------------------------------------------------------
-
-IMAGE_WIDTH = 2400
-
-MARGIN_X = 70
-TABLE_WIDTH = IMAGE_WIDTH - 2 * MARGIN_X
-
-HEADER_HEIGHT = 440
-TABLE_HEADER_HEIGHT = 86
-ROW_HEIGHT = 112
-FOOTER_HEIGHT = 105
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+log = logging.getLogger("forex_fa")
 
 
-# ---------------------------------------------------------
-# Colors
-# ---------------------------------------------------------
+# =========================================================
+# ابعاد و رنگ‌ها (واحدها بر پایه‌ی عرض ۲۴۰۰ پیکسل)
+# =========================================================
 
-BG_TOP = "#071525"
-BG_BOTTOM = "#101F30"
+WIDTH = 2400
+SCALE = 2  # رسم با کیفیت دو برابر و کوچک‌سازی نهایی => لبه‌های نرم (anti-alias)
 
-PANEL = "#14283B"
-PANEL_ALT = "#1A3045"
+MARGIN = 90
+TOP_AREA = 330
+HEAD_H = 112
+ROW_H = 118
+ROW_GAP = 12
+LEGEND_H = 190
+CANDLES_H = 300
 
-TABLE_HEAD = "#203B55"
-
-ROW_A = "#15293C"
-ROW_B = "#1B3247"
-
-WHITE = "#F4F7FA"
-MUTED = "#AFC0CE"
-
-GOLD = "#E8BD62"
-GOLD_DARK = "#9B7430"
-
-GRID = "#38536A"
-
+WHITE = "#FFFFFF"
+NAVY = "#0B1F6B"
+BLUE = "#0A66C8"
+ROW_A = "#CBDFF3"
+ROW_B = "#DBE8F6"
+MUTED = "#6B7A90"
+CANDLE = "#A9D2F5"
 
 IMPACT_COLORS = {
-    "high": "#D94D55",
-    "medium": "#D98B3D",
-    "low": "#B99A43",
-    "holiday": "#637D91",
+    "high": "#F01A1A",
+    "medium": "#F59A1B",
+    "low": "#F7E017",
+    "holiday": "#BDBDBD",
 }
 
 IMPACT_FA = {
@@ -100,922 +104,568 @@ IMPACT_FA = {
     "holiday": "تعطیلی",
 }
 
-
-# ---------------------------------------------------------
-# Table columns
-# From right to left
-# ---------------------------------------------------------
-
+# ترتیب ستون‌ها از چپ به راست (مثل تصویر مرجع). جمع عرض‌ها = عرض جدول
 COLUMNS = [
-    ("time", "زمان ایران", 220),
-    ("currency", "ارز", 180),
-    ("impact", "اهمیت", 190),
-    ("title", "رویداد اقتصادی", 1040),
-    ("actual", "واقعی", 210),
-    ("forecast", "پیش‌بینی", 210),
-    ("previous", "قبلی", 210),
+    ("time", "زمان", 230),
+    ("currency", "ارز", 230),
+    ("country", "کشور", 230),
+    ("event", "رویداد", 880),
+    ("impact", "اهمیت", 250),
+    ("forecast", "پیش‌بینی", 200),
+    ("previous", "قبلی", 200),
+]
+TABLE_WIDTH = WIDTH - 2 * MARGIN
+assert sum(c[2] for c in COLUMNS) == TABLE_WIDTH, "جمع عرض ستون‌ها باید برابر عرض جدول باشد"
+
+CURRENCY_TO_FLAG = {
+    "USD": "us", "EUR": "eu", "GBP": "gb", "JPY": "jp", "CHF": "ch",
+    "CAD": "ca", "AUD": "au", "NZD": "nz", "CNY": "cn", "CNH": "cn",
+    "SEK": "se", "NOK": "no", "SGD": "sg", "HKD": "hk", "MXN": "mx",
+    "ZAR": "za", "TRY": "tr", "INR": "in", "KRW": "kr", "BRL": "br",
+}
+
+PERSIAN_WEEKDAYS = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"]
+PERSIAN_MONTHS = [
+    "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+    "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
 ]
 
-assert sum(width for _, _, width in COLUMNS) == TABLE_WIDTH
+GREGORIAN_MONTHS_FA = [
+    "ژانویه", "فوریه", "مارس", "آوریل", "مه", "ژوئن",
+    "ژوئیه", "اوت", "سپتامبر", "اکتبر", "نوامبر", "دسامبر",
+]
 
 
-# ---------------------------------------------------------
-# Logging and secrets
-# ---------------------------------------------------------
+# =========================================================
+# متن فارسی و فونت
+# =========================================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+PERSIAN_RE = re.compile(r"[\u0600-\u06FF]")
 
 
-def require_secrets():
-    missing = [
-        name
-        for name, value in (
-            ("GEMINI_API_KEY", GEMINI_API_KEY),
-            ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
-            ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
+def rtl(value) -> str:
+    """آماده‌سازی متن فارسی برای Pillow (اتصال حروف + ترتیب راست‌به‌چپ)."""
+    return get_display(arabic_reshaper.reshape("" if value is None else str(value)))
+
+
+def persian_digits(value) -> str:
+    return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+@lru_cache(maxsize=None)
+def font(bold: bool, size: int) -> ImageFont.FreeTypeFont:
+    path = FONT_BOLD_PATH if bold else FONT_REGULAR_PATH
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"فونت پیدا نشد: {path} — مرحله‌ی دانلود Vazirmatn را در workflow بررسی کنید."
         )
-        if not value
-    ]
-
-    if missing:
-        raise RuntimeError(
-            "Missing GitHub secret(s): " + ", ".join(missing)
-        )
+    # BASIC: شکل‌دهی و راست‌به‌چپ را خودمان (reshaper + bidi) انجام می‌دهیم؛
+    # با raqm حروف دوباره پردازش و وارونه می‌شوند.
+    return ImageFont.truetype(path, size * SCALE, layout_engine=ImageFont.Layout.BASIC)
 
 
-# ---------------------------------------------------------
-# Load Vazirmatn fonts
-# ---------------------------------------------------------
-
-FONT_TITLE = load_font(FONT_BOLD_PATH, 68)
-FONT_BRAND = load_font(FONT_BOLD_PATH, 29)
-FONT_DATE = load_font(FONT_BOLD_PATH, 42)
-FONT_GREGORIAN = load_font(FONT_REGULAR_PATH, 25)
-
-FONT_HEAD = load_font(FONT_BOLD_PATH, 30)
-FONT_CELL = load_font(FONT_BOLD_PATH, 29)
-FONT_SMALL = load_font(FONT_REGULAR_PATH, 22)
-
-logging.info("Using font: Vazirmatn Regular and Bold")
-
-
-# ---------------------------------------------------------
-# Persian text helpers
-# ---------------------------------------------------------
-
-def rtl(value):
-    text = str(value if value is not None else "")
-    return get_display(arabic_reshaper.reshape(text))
-
-
-def persian_digits(value):
-    return str(value).translate(
-        str.maketrans(
-            "0123456789",
-            "۰۱۲۳۴۵۶۷۸۹"
-        )
-    )
-
-
-def draw_centered(
-    draw,
-    center,
-    value,
-    font_obj,
-    fill,
-    direction="rtl"
-):
-    rendered = rtl(value) if direction == "rtl" else str(value)
-
-    box = draw.textbbox(
-        (0, 0),
-        rendered,
-        font=font_obj
-    )
-
-    width = box[2] - box[0]
-    height = box[3] - box[1]
-
-    x = center[0] - width / 2
-    y = center[1] - height / 2 - box[1]
-
-    draw.text(
-        (x, y),
-        rendered,
-        font=font_obj,
-        fill=fill
-    )
-
-
-def wrap_text(value, font_obj, max_width, max_lines=2):
+def wrap_text(value: str, fnt, max_width: float, max_lines: int = 2) -> list[str]:
+    """شکستن متن به خط‌ها؛ اگر طولانی بود خط آخر با «…» کوتاه می‌شود."""
     words = str(value or "").split()
-
     if not words:
         return ["—"]
 
-    lines = []
-    current = ""
-
+    limit = max_width * SCALE
+    lines, current = [], ""
     for word in words:
         candidate = f"{current} {word}".strip()
-
-        if font_obj.getlength(rtl(candidate)) <= max_width:
+        if fnt.getlength(rtl(candidate)) <= limit:
             current = candidate
         else:
             if current:
                 lines.append(current)
-
             current = word
-
     if current:
         lines.append(current)
 
     if len(lines) > max_lines:
         lines = lines[:max_lines]
-
         last = lines[-1]
-
-        while (
-            last
-            and font_obj.getlength(rtl(last + "…")) > max_width
-        ):
-            last = (
-                last.rsplit(" ", 1)[0]
-                if " " in last
-                else last[:-1]
-            )
-
+        while last and fnt.getlength(rtl(last + "…")) > limit:
+            last = last.rsplit(" ", 1)[0] if " " in last else last[:-1]
         lines[-1] = (last or lines[-1]) + "…"
-
     return lines
 
 
-# ---------------------------------------------------------
-# Calendar data
-# ---------------------------------------------------------
+# =========================================================
+# بوم رسم (با مقیاس‌گذاری خودکار)
+# =========================================================
 
-def get_today_events():
+class Canvas:
+    """لایه‌ی نازک روی Pillow: همه‌ی مختصات بر پایه‌ی واحد پایه و مقیاس خودکار."""
 
-    logging.info("Downloading economic calendar data...")
+    def __init__(self, width: int, height: int):
+        self.width, self.height = width, height
+        self.img = Image.new("RGB", (width * SCALE, height * SCALE), WHITE)
+        self.d = ImageDraw.Draw(self.img)
 
-    response = requests.get(
+    @staticmethod
+    def _s(values):
+        return [v * SCALE for v in values]
+
+    def rect(self, box, fill):
+        self.d.rectangle(self._s(box), fill=fill)
+
+    def rrect(self, box, radius, fill=None, outline=None, width=0, corners=None):
+        self.d.rounded_rectangle(
+            self._s(box), radius=radius * SCALE, fill=fill,
+            outline=outline, width=width * SCALE, corners=corners,
+        )
+
+    def line(self, box, fill, width=1):
+        self.d.line(self._s(box), fill=fill, width=max(1, int(width * SCALE)))
+
+    def circle(self, cx, cy, r, fill, outline=None, width=0):
+        self.d.ellipse(
+            self._s((cx - r, cy - r, cx + r, cy + r)),
+            fill=fill, outline=outline, width=width * SCALE,
+        )
+
+    def text(self, xy, value, size, fill, bold=True, anchor="mm", persian=True):
+        rendered = rtl(value) if persian else str(value)
+        self.d.text(
+            (xy[0] * SCALE, xy[1] * SCALE), rendered,
+            font=font(bold, size), fill=fill, anchor=anchor,
+        )
+
+    def paste(self, image: Image.Image, xy, mask=None):
+        self.img.paste(image, (int(xy[0] * SCALE), int(xy[1] * SCALE)), mask)
+
+    def export(self) -> bytes:
+        final = self.img.resize((self.width, self.height), Image.LANCZOS)
+        buf = BytesIO()
+        final.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+
+# =========================================================
+# HTTP با تلاش مجدد
+# =========================================================
+
+def make_session() -> requests.Session:
+    session = requests.Session()
+    retry = Retry(
+        total=3, backoff_factor=2,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=None,
+    )
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    session.headers["User-Agent"] = "ForexFactoryFa/2.0"
+    return session
+
+
+SESSION = make_session()
+
+
+# =========================================================
+# داده‌ی تقویم
+# =========================================================
+
+def fetch_today_events() -> list[dict]:
+    log.info("Downloading economic calendar data...")
+    response = SESSION.get(
         CALENDAR_URL,
-        params={
-            "days": 2,
-            "impact": "all",
-            "format": "json",
-        },
+        params={"days": 2, "impact": "all", "format": "json"},
         timeout=40,
-        headers={
-            "User-Agent": "ForexFactoryFa/1.0"
-        },
     )
-
     response.raise_for_status()
-
     payload = response.json()
-
-    events = (
-        payload.get("events", [])
-        if isinstance(payload, dict)
-        else []
-    )
+    events = payload.get("events", []) if isinstance(payload, dict) else []
 
     today = datetime.now(TEHRAN).date()
-
-    todays_events = []
-
+    result = []
     for event in events:
-
-        timestamp = event.get("ts")
-
-        if timestamp in (None, ""):
-            continue
-
         try:
-            local_dt = datetime.fromtimestamp(
-                int(timestamp),
-                timezone.utc
-            ).astimezone(TEHRAN)
-
+            local_dt = datetime.fromtimestamp(int(event.get("ts")), timezone.utc).astimezone(TEHRAN)
         except (TypeError, ValueError, OSError):
-            logging.warning(
-                "Skipping event with invalid timestamp: %r",
-                timestamp
-            )
+            log.warning("Skipping event with invalid timestamp: %r", event.get("ts"))
             continue
-
         if local_dt.date() == today:
+            result.append({**event, "local_dt": local_dt})
 
-            item = dict(event)
-
-            item["local_time"] = local_dt.strftime("%H:%M")
-            item["local_datetime"] = local_dt
-
-            todays_events.append(item)
-
-    todays_events.sort(
-        key=lambda item: item["local_datetime"]
-    )
-
-    logging.info(
-        "Found %d events for Tehran date %s",
-        len(todays_events),
-        today
-    )
-
-    return todays_events
+    result.sort(key=lambda e: e["local_dt"])
+    log.info("Found %d events for Tehran date %s", len(result), today)
+    return result
 
 
-# ---------------------------------------------------------
-# Gemini translation
-# ---------------------------------------------------------
-
-def translate_events(events):
-
-    if not events:
-        return events
-
-    titles = [
-        str(event.get("title") or "")
-        for event in events
+def demo_events() -> list[dict]:
+    """داده‌ی نمونه برای تست ظاهر تصویر."""
+    now = datetime.now(TEHRAN).replace(second=0, microsecond=0)
+    rows = [
+        ("JPY", "holiday", "Bank Holiday", "بانک تعطیل", "", "", True),
+        ("NZD", "low", "ANZ Commodity Prices m/m", "قیمت کالاهای ANZ (ماهانه)", "", "-0.4%", False),
+        ("CHF", "low", "Unemployment Rate", "نرخ بیکاری", "2.8%", "2.8%", False),
+        ("EUR", "low", "French Industrial Production m/m", "تولید صنعتی فرانسه (ماهانه)", "0.4%", "0.7%", False),
+        ("CHF", "medium", "SNB Chairman Schlegel Speaks", "سخنرانی شلگل، رئیس بانک ملی سوئیس", "", "", False),
+        ("USD", "low", "Trade Balance", "تراز تجاری", "-124.7B", "-122.7B", False),
+        ("CAD", "medium", "Ivey PMI", "شاخص PMI آیوی", "51.2", "51.3", False),
+        ("NZD", "high", "Employment Change q/y", "تغییر اشتغال نیوزیلند و بررسی بازار کار فصلی", "0.1%", "-0.1%", False),
     ]
+    hours = [0, 2, 6, 8, 9, 13, 15, 23]
+    out = []
+    for i, (cur, imp, title, fa, fc, pv, allday) in enumerate(rows):
+        out.append({
+            "currency": cur, "impact": imp, "title": title, "title_fa": fa,
+            "forecast": fc, "previous": pv, "all_day": allday,
+            "local_dt": now.replace(hour=hours[i], minute=(i * 15) % 60),
+        })
+    return out
+
+
+# =========================================================
+# ترجمه با Gemini
+# =========================================================
+
+def translate_events(events: list[dict]) -> None:
+    """عنوان فارسی را در کلید title_fa هر رویداد می‌گذارد (در صورت خطا همان عنوان انگلیسی)."""
+    for e in events:
+        e["title_fa"] = str(e.get("title") or "")
+
+    unique = list(dict.fromkeys(e["title_fa"] for e in events if e["title_fa"]))
+    if not unique:
+        return
+
+    from google import genai
+    from google.genai import types
 
     prompt = (
-        "Translate each Forex/economic calendar event title "
-        "from English to concise, accurate Persian. "
-        "Translation only; no analysis, explanation, or extra facts. "
-        "Keep abbreviations and proper names where appropriate. "
-        "Return ONLY valid JSON with this exact structure: "
-        '{"translations": ["..."]}.\n\nTitles:\n'
-        + json.dumps(titles, ensure_ascii=False)
+        "Translate each Forex/economic calendar event title from English to concise, "
+        "accurate Persian. Translation only; no analysis or extra facts. "
+        "Keep abbreviations (CPI, PMI, GDP, FOMC...) and proper names where appropriate. "
+        'Return ONLY JSON: {"translations": ["..."]} with the same order and count.\n\n'
+        "Titles:\n" + json.dumps(unique, ensure_ascii=False)
     )
 
+    client = genai.Client(api_key=GEMINI_API_KEY)
     for attempt in range(1, 4):
-
         try:
-
-            logging.info(
-                "Gemini translation attempt %d/3",
-                attempt
-            )
-
-            client = genai.Client(
-                api_key=GEMINI_API_KEY
-            )
-
+            log.info("Gemini translation attempt %d/3", attempt)
             result = client.models.generate_content(
                 model=GEMINI_MODEL,
-                contents=prompt
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (result.text or "").strip(), flags=re.I)
+            translations = json.loads(raw).get("translations", [])
+            if not isinstance(translations, list) or len(translations) != len(unique):
+                raise ValueError("تعداد ترجمه‌ها با تعداد عنوان‌ها برابر نیست")
 
-            raw = (result.text or "").strip()
-
-            raw = re.sub(
-                r"^```(?:json)?\s*|\s*```$",
-                "",
-                raw,
-                flags=re.I
-            )
-
-            parsed = json.loads(raw)
-
-            translations = parsed.get("translations", [])
-
-            if (
-                not isinstance(translations, list)
-                or len(translations) != len(events)
-            ):
-                raise ValueError(
-                    "Gemini returned a different number of translations"
-                )
-
-            for event, translated in zip(events, translations):
-
-                translated = str(translated or "").strip()
-
-                event["title_fa"] = (
-                    translated
-                    or str(event.get("title") or "")
-                )
-
-            logging.info("Gemini translation completed")
-
-            return events
-
-        except Exception as exc:
-
-            logging.warning(
-                "Gemini attempt %d failed: %s",
-                attempt,
-                exc
-            )
-
+            mapping = {src: (str(t or "").strip() or src) for src, t in zip(unique, translations)}
+            for e in events:
+                e["title_fa"] = mapping.get(e["title_fa"], e["title_fa"])
+            log.info("Gemini translation completed")
+            return
+        except Exception as exc:  # noqa: BLE001 - هر خطایی باید به تلاش بعدی برسد
+            log.warning("Gemini attempt %d failed: %s", attempt, exc)
             if attempt < 3:
                 time.sleep(8 * attempt)
 
-    logging.error(
-        "Translation unavailable; using source titles for this run"
-    )
-
-    for event in events:
-        event["title_fa"] = str(event.get("title") or "")
-
-    return events
+    log.error("Translation unavailable; using source titles for this run")
 
 
-# ---------------------------------------------------------
-# Persian date
-# ---------------------------------------------------------
+# =========================================================
+# تاریخ
+# =========================================================
 
-PERSIAN_WEEKDAYS = [
-    "دوشنبه",
-    "سه‌شنبه",
-    "چهارشنبه",
-    "پنجشنبه",
-    "جمعه",
-    "شنبه",
-    "یکشنبه",
-]
-
-PERSIAN_MONTHS = [
-    "فروردین",
-    "اردیبهشت",
-    "خرداد",
-    "تیر",
-    "مرداد",
-    "شهریور",
-    "مهر",
-    "آبان",
-    "آذر",
-    "دی",
-    "بهمن",
-    "اسفند",
-]
-
-
-def get_persian_date():
-
+def persian_date_texts() -> tuple[str, str]:
     now = datetime.now(TEHRAN)
-
-    jalali = jdatetime.date.fromgregorian(
-        date=now.date()
+    j = jdatetime.date.fromgregorian(date=now.date())
+    jalali = (
+        f"{PERSIAN_WEEKDAYS[now.weekday()]}  "
+        f"{persian_digits(j.day)} {PERSIAN_MONTHS[j.month - 1]} {persian_digits(j.year)}"
     )
-
-    weekday = PERSIAN_WEEKDAYS[
-        jalali.togregorian().weekday()
-    ]
-
-    jalali_text = (
-        f"{weekday}  "
-        f"{persian_digits(jalali.day)} "
-        f"{PERSIAN_MONTHS[jalali.month - 1]} "
-        f"{persian_digits(jalali.year)}"
+    gregorian = (
+        f"{persian_digits(now.day)} {GREGORIAN_MONTHS_FA[now.month - 1]} "
+        f"{persian_digits(now.year)}"
     )
-
-    gregorian_text = now.strftime("%d %B %Y")
-
-    return jalali_text, gregorian_text
+    return jalali, gregorian
 
 
-# ---------------------------------------------------------
-# Drawing helpers
-# ---------------------------------------------------------
+# =========================================================
+# پرچم‌ها
+# =========================================================
 
-def draw_gradient_background(image):
-
-    draw = ImageDraw.Draw(image)
-
-    top = (7, 21, 37)
-    bottom = (16, 31, 48)
-
-    for y in range(image.height):
-
-        t = y / max(image.height - 1, 1)
-
-        color = tuple(
-            int(top[i] * (1 - t) + bottom[i] * t)
-            for i in range(3)
-        )
-
-        draw.line(
-            (0, y, image.width, y),
-            fill=color
-        )
+@lru_cache(maxsize=None)
+def load_flag(currency: str) -> Image.Image | None:
+    code = CURRENCY_TO_FLAG.get(currency)
+    if not code:
+        return None
+    path = FLAGS_DIR / f"{code}.png"
+    try:
+        if not path.exists():
+            FLAGS_DIR.mkdir(exist_ok=True)
+            r = SESSION.get(FLAG_URL.format(code=code), timeout=10)
+            r.raise_for_status()
+            path.write_bytes(r.content)
+        return Image.open(path).convert("RGBA")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Flag %s unavailable: %s", code, exc)
+        return None
 
 
-# ---------------------------------------------------------
-# Draw calendar image
-# ---------------------------------------------------------
+def draw_flag(cv: Canvas, currency: str, cx: float, cy: float, h: int = 62):
+    flag = load_flag(currency)
+    if flag is None:  # جایگزین: نشان خاکستری با کد ارز
+        cv.rrect((cx - 56, cy - h / 2, cx + 56, cy + h / 2), 10, fill="#B8C7D9")
+        cv.text((cx, cy), currency[:3], 28, NAVY, persian=False)
+        return
 
-def draw_calendar_image(events):
+    w = round(h * flag.width / flag.height)
+    flag = flag.resize((w * SCALE, h * SCALE), Image.LANCZOS)
+    mask = Image.new("L", flag.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, *flag.size), radius=8 * SCALE, fill=255)
+    cv.paste(flag, (cx - w / 2, cy - h / 2), mask)
 
-    jalali_date, gregorian_date = get_persian_date()
 
-    row_count = max(len(events), 1)
+# =========================================================
+# بخش‌های تصویر
+# =========================================================
 
-    image_height = (
-        HEADER_HEIGHT
-        + TABLE_HEADER_HEIGHT
-        + row_count * ROW_HEIGHT
-        + FOOTER_HEIGHT
+@dataclass
+class Layout:
+    table_top: int
+    rows_top: int
+    rows_end: int
+    legend_top: int
+    height: int
+
+
+def compute_layout(row_count: int) -> Layout:
+    table_top = TOP_AREA
+    rows_top = table_top + HEAD_H + 16
+    rows_end = rows_top + row_count * (ROW_H + ROW_GAP)
+    legend_top = rows_end + 50
+    height = legend_top + LEGEND_H + 80 + CANDLES_H
+    return Layout(table_top, rows_top, rows_end, legend_top, height)
+
+
+def draw_top_area(cv: Canvas, jalali: str, gregorian: str):
+    # عنوان (چپ)
+    cv.text((MARGIN, 130), "تقویم اقتصادی", 104, NAVY, anchor="lm")
+    cv.text((MARGIN + 6, 225), "ECONOMIC CALENDAR", 34, MUTED, anchor="lm", persian=False)
+
+    # لوگو یا نام برند (وسط)
+    if os.path.isfile(LOGO_PATH):
+        logo = Image.open(LOGO_PATH).convert("RGBA")
+        h = 230
+        logo = logo.resize((round(h * logo.width / logo.height) * SCALE, h * SCALE), Image.LANCZOS)
+        cv.paste(logo, (WIDTH / 2 - logo.width / SCALE / 2, 50), logo)
+    else:
+        cv.text((WIDTH / 2, 150), BRAND_TEXT, 44, NAVY, persian=False)
+        cv.line((WIDTH / 2 - 230, 200, WIDTH / 2 + 230, 200), BLUE, 4)
+
+    # تاریخ (راست)
+    cv.text((WIDTH - MARGIN, 120), jalali, 60, NAVY, anchor="rm")
+    cv.text((WIDTH - MARGIN, 205), gregorian, 36, MUTED, anchor="rm", bold=False)
+
+
+def column_spans() -> dict[str, tuple[int, int]]:
+    spans, x = {}, MARGIN
+    for key, _, width in COLUMNS:
+        spans[key] = (x, x + width)
+        x += width
+    return spans
+
+
+def draw_table_header(cv: Canvas, top: int, spans):
+    cv.rrect((MARGIN, top, WIDTH - MARGIN, top + HEAD_H), 56, fill=BLUE,
+             corners=(True, True, False, False))
+    for key, label, _ in COLUMNS:
+        x1, x2 = spans[key]
+        cv.text(((x1 + x2) / 2, top + HEAD_H / 2), label, 38, WHITE)
+
+
+def draw_row(cv: Canvas, index: int, top: int, event: dict, spans):
+    cy = top + ROW_H / 2
+    cv.rrect((MARGIN, top, WIDTH - MARGIN, top + ROW_H), 18,
+             fill=ROW_A if index % 2 == 0 else ROW_B)
+
+    def center(key):
+        x1, x2 = spans[key]
+        return (x1 + x2) / 2
+
+    impact = str(event.get("impact") or "low").lower()
+    currency = str(event.get("currency") or "").upper()
+
+    # زمان
+    time_text = "تمام روز" if (event.get("all_day") or impact == "holiday") \
+        else event["local_dt"].strftime("%H:%M")
+    cv.text((center("time"), cy), time_text, 40, NAVY, persian=time_text == "تمام روز")
+
+    # ارز و پرچم
+    cv.text((center("currency"), cy), currency or "—", 40, NAVY, persian=False)
+    if currency:
+        draw_flag(cv, currency, center("country"), cy)
+
+    # عنوان رویداد (راست‌چین فارسی، چپ‌چین برای متن لاتین)
+    x1, x2 = spans["event"]
+    title = event.get("title_fa") or event.get("title") or "—"
+    is_fa = bool(PERSIAN_RE.search(title))
+    anchor, tx = ("rm", x2 - 30) if is_fa else ("lm", x1 + 30)
+    lines = wrap_text(title, font(True, 38), x2 - x1 - 60)
+    if len(lines) == 1:
+        cv.text((tx, cy), lines[0], 38, NAVY, anchor=anchor)
+    else:
+        cv.text((tx, cy - 24), lines[0], 36, NAVY, anchor=anchor)
+        cv.text((tx, cy + 24), lines[1], 36, NAVY, anchor=anchor)
+
+    # نقطه‌ی اهمیت
+    cv.circle(center("impact"), cy, 24, IMPACT_COLORS.get(impact, IMPACT_COLORS["low"]))
+
+    # پیش‌بینی و قبلی
+    for key in ("forecast", "previous"):
+        value = event.get(key)
+        cv.text((center(key), cy), "-" if value in (None, "") else str(value),
+                40, NAVY, persian=False)
+
+
+def draw_legend(cv: Canvas, top: int, event_count: int):
+    cv.rrect((MARGIN, top, WIDTH - MARGIN, top + LEGEND_H), 34, fill=WHITE, outline="#1A1A1A", width=2)
+    cy = top + LEGEND_H / 2
+
+    # اهمیت رویداد
+    cv.text((MARGIN + 380, cy), "اهمیت رویداد", 38, NAVY, anchor="rm")
+    for i, key in enumerate(("high", "medium", "low", "holiday")):
+        x = MARGIN + 450 + i * 220
+        cv.circle(x, cy, 17, IMPACT_COLORS[key])
+        cv.text((x + 34, cy), IMPACT_FA[key], 34, NAVY, anchor="lm", bold=False)
+
+    # توضیح ساعت (حباب زرد)
+    bx = WIDTH - MARGIN - 800
+    cv.rrect((bx, cy - 38, bx + 90, cy + 32), 14, fill="#FFE91F", outline="#111", width=3)
+    cv.d.polygon(
+        [((bx + 30) * SCALE, (cy + 30) * SCALE), ((bx + 48) * SCALE, (cy + 56) * SCALE),
+         ((bx + 62) * SCALE, (cy + 30) * SCALE)], fill="#FFE91F", outline="#111",
     )
-
-    image = Image.new(
-        "RGB",
-        (IMAGE_WIDTH, image_height),
-        BG_TOP
-    )
-
-    draw_gradient_background(image)
-
-    draw = ImageDraw.Draw(image)
-
-    # Header panel
-
-    draw.rounded_rectangle(
-        (
-            MARGIN_X,
-            28,
-            IMAGE_WIDTH - MARGIN_X,
-            405
-        ),
-        radius=30,
-        fill=PANEL,
-        outline=GOLD_DARK,
-        width=3
-    )
-
-    draw.rounded_rectangle(
-        (
-            MARGIN_X + 18,
-            46,
-            MARGIN_X + 34,
-            385
-        ),
-        radius=8,
-        fill=GOLD
-    )
-
-    draw_centered(
-        draw,
-        (IMAGE_WIDTH // 2, 112),
-        "تقویم اقتصادی روزانه فارکس",
-        FONT_TITLE,
-        GOLD
-    )
-
-    draw_centered(
-        draw,
-        (IMAGE_WIDTH // 2, 185),
-        "FOREX FACTORY  |  FA",
-        FONT_BRAND,
-        WHITE,
-        direction="ltr"
-    )
-
-    draw.line(
-        (
-            IMAGE_WIDTH // 2 - 280,
-            225,
-            IMAGE_WIDTH // 2 + 280,
-            225
-        ),
-        fill=GOLD_DARK,
-        width=2
-    )
-
-    draw_centered(
-        draw,
-        (IMAGE_WIDTH // 2, 282),
-        jalali_date,
-        FONT_DATE,
-        WHITE
-    )
-
-    draw_centered(
-        draw,
-        (IMAGE_WIDTH // 2, 342),
-        f"{gregorian_date}  |  Tehran Time",
-        FONT_GREGORIAN,
-        MUTED,
-        direction="ltr"
-    )
-
-    # Table
-
-    table_left = MARGIN_X
-    table_right = IMAGE_WIDTH - MARGIN_X
-
-    table_top = HEADER_HEIGHT
-
-    table_bottom = (
-        table_top
-        + TABLE_HEADER_HEIGHT
-        + row_count * ROW_HEIGHT
-    )
-
-    draw.rounded_rectangle(
-        (
-            table_left,
-            table_top,
-            table_right,
-            table_bottom
-        ),
-        radius=22,
-        fill=ROW_A,
-        outline=GRID,
-        width=2
-    )
-
-    draw.rounded_rectangle(
-        (
-            table_left,
-            table_top,
-            table_right,
-            table_top + TABLE_HEADER_HEIGHT
-        ),
-        radius=20,
-        fill=TABLE_HEAD
-    )
-
-    draw.rectangle(
-        (
-            table_left,
-            table_top + TABLE_HEADER_HEIGHT - 20,
-            table_right,
-            table_top + TABLE_HEADER_HEIGHT
-        ),
-        fill=TABLE_HEAD
-    )
-
-    positions = {}
-
-    x_right = table_right
-
-    for key, label, width in COLUMNS:
-
-        x_left = x_right - width
-
-        positions[key] = (x_left, x_right)
-
-        draw_centered(
-            draw,
-            (
-                (x_left + x_right) // 2,
-                table_top + TABLE_HEADER_HEIGHT // 2
-            ),
-            label,
-            FONT_HEAD,
-            GOLD
-        )
-
-        if x_left > table_left:
-
-            draw.line(
-                (
-                    x_left,
-                    table_top + 12,
-                    x_left,
-                    table_bottom - 8
-                ),
-                fill=GRID,
-                width=1
-            )
-
-        x_right = x_left
-
-    row_top = table_top + TABLE_HEADER_HEIGHT
-
-    if not events:
-
-        draw_centered(
-            draw,
-            (
-                IMAGE_WIDTH // 2,
-                row_top + ROW_HEIGHT // 2
-            ),
-            "برای امروز رویداد اقتصادی ثبت نشده است",
-            FONT_CELL,
-            WHITE
-        )
-
-    # Event rows
-
-    for index, event in enumerate(events):
-
-        row_bottom = row_top + ROW_HEIGHT
-
-        row_color = (
-            ROW_A
-            if index % 2 == 0
-            else ROW_B
-        )
-
-        draw.rectangle(
-            (
-                table_left + 2,
-                row_top,
-                table_right - 2,
-                row_bottom
-            ),
-            fill=row_color
-        )
-
-        draw.line(
-            (
-                table_left + 8,
-                row_bottom,
-                table_right - 8,
-                row_bottom
-            ),
-            fill=GRID,
-            width=1
-        )
-
-        # Time
-
-        x1, x2 = positions["time"]
-
-        draw_centered(
-            draw,
-            (
-                (x1 + x2) // 2,
-                row_top + ROW_HEIGHT // 2
-            ),
-            event.get("local_time", "--:--"),
-            FONT_CELL,
-            WHITE,
-            direction="ltr"
-        )
-
-        # Currency
-
-        x1, x2 = positions["currency"]
-
-        currency = str(
-            event.get("currency") or "—"
-        ).upper()
-
-        draw.rounded_rectangle(
-            (
-                x1 + 28,
-                row_top + 31,
-                x2 - 28,
-                row_top + 81
-            ),
-            radius=12,
-            fill="#304B63",
-            outline="#58748B",
-            width=1
-        )
-
-        draw_centered(
-            draw,
-            (
-                (x1 + x2) // 2,
-                row_top + ROW_HEIGHT // 2
-            ),
-            currency,
-            FONT_CELL,
-            WHITE,
-            direction="ltr"
-        )
-
-        # Impact
-
-        x1, x2 = positions["impact"]
-
-        impact = str(
-            event.get("impact") or "low"
-        ).lower()
-
-        impact_color = IMPACT_COLORS.get(
-            impact,
-            IMPACT_COLORS["low"]
-        )
-
-        draw.rounded_rectangle(
-            (
-                x1 + 24,
-                row_top + 31,
-                x2 - 24,
-                row_top + 81
-            ),
-            radius=12,
-            fill=impact_color
-        )
-
-        draw_centered(
-            draw,
-            (
-                (x1 + x2) // 2,
-                row_top + ROW_HEIGHT // 2
-            ),
-            IMPACT_FA.get(impact, "کم"),
-            FONT_CELL,
-            WHITE
-        )
-
-        # Event title
-
-        x1, x2 = positions["title"]
-
-        title = (
-            event.get("title_fa")
-            or event.get("title")
-            or "—"
-        )
-
-        lines = wrap_text(
-            title,
-            FONT_CELL,
-            x2 - x1 - 52,
-            max_lines=2
-        )
-
-        if len(lines) == 1:
-
-            draw_centered(
-                draw,
-                (
-                    (x1 + x2) // 2,
-                    row_top + ROW_HEIGHT // 2
-                ),
-                lines[0],
-                FONT_CELL,
-                WHITE
-            )
-
-        else:
-
-            draw_centered(
-                draw,
-                (
-                    (x1 + x2) // 2,
-                    row_top + 39
-                ),
-                lines[0],
-                FONT_CELL,
-                WHITE
-            )
-
-            draw_centered(
-                draw,
-                (
-                    (x1 + x2) // 2,
-                    row_top + 78
-                ),
-                lines[1],
-                FONT_CELL,
-                WHITE
-            )
-
-        # Actual / forecast / previous
-
-        for key in ("actual", "forecast", "previous"):
-
-            x1, x2 = positions[key]
-
-            value = event.get(key)
-
-            value = (
-                "—"
-                if value in (None, "")
-                else str(value)
-            )
-
-            draw_centered(
-                draw,
-                (
-                    (x1 + x2) // 2,
-                    row_top + ROW_HEIGHT // 2
-                ),
-                value,
-                FONT_CELL,
-                WHITE,
-                direction="ltr"
-            )
-
-        row_top = row_bottom
-
-    # Footer
-
-    footer_y = table_bottom + FOOTER_HEIGHT // 2
-
-    draw.line(
-        (
-            MARGIN_X + 20,
-            table_bottom + 25,
-            IMAGE_WIDTH - MARGIN_X - 20,
-            table_bottom + 25
-        ),
-        fill=GOLD_DARK,
-        width=2
-    )
-
-    draw_centered(
-        draw,
-        (IMAGE_WIDTH // 2, footer_y),
-        (
-            f"تعداد رویدادها: "
-            f"{persian_digits(len(events))}"
-            f"   |   منبع داده: ShowMyTrades"
-        ),
-        FONT_SMALL,
-        MUTED
-    )
-
-    output = BytesIO()
-
-    image.save(
-        output,
-        format="PNG",
-        optimize=True
-    )
-
-    output.seek(0)
-
-    return output
-
-
-# ---------------------------------------------------------
-# Telegram
-# ---------------------------------------------------------
-
-def send_to_telegram(image_file):
-
-    logging.info("Sending daily calendar to Telegram...")
-
-    url = (
-        f"https://api.telegram.org/"
-        f"bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
-    )
-
-    caption = (
-        "تقویم اقتصادی روزانه فارکس | Forex Factory_Fa\n"
-        "ترجمه فارسی رویدادها | ساعت رسمی تهران"
-    )
-
-    response = requests.post(
-        url,
-        data={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "caption": caption
-        },
-        files={
-            "photo": (
-                "forex_factory_fa.png",
-                image_file,
-                "image/png"
-            )
-        },
-        timeout=90
-    )
-
-    response.raise_for_status()
-
-    result = response.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(
-            f"Telegram API error: {result}"
-        )
-
-    logging.info("Telegram message sent successfully")
-
-
-# ---------------------------------------------------------
-# Main
-# ---------------------------------------------------------
-
-def main():
-
-    require_secrets()
-
-    logging.info(
-        "Forex Factory_Fa daily bot started"
-    )
-
-    events = get_today_events()
+    cv.text((bx + 45, cy - 3), "!", 48, "#111", persian=False)
+    cv.text((bx + 120, cy), "ساعت‌ها به وقت تهران است", 36, NAVY, anchor="lm", bold=False)
+
+    # تعداد رویدادها (راست) و منبع داده (چپ)، جدا از هم
+    y = top + LEGEND_H + 42
+    cv.text((WIDTH / 2 + 40, y), f"تعداد رویدادها: {persian_digits(event_count)}",
+            26, MUTED, anchor="lm", bold=False)
+    cv.text((WIDTH / 2, y), "|", 26, MUTED, persian=False, bold=False)
+    cv.text((WIDTH / 2 - 40, y), f"منبع داده: {DATA_SOURCE}",
+            26, MUTED, anchor="rm", bold=False)
+
+
+def draw_candles(cv: Canvas, height: int, seed: str):
+    """کندل‌های تزئینی پایین تصویر؛ seed ثابت در هر روز => خروجی تکرارپذیر."""
+    rng = random.Random(seed)
+    count = 72
+    step = WIDTH / count
+    base, price = height, CANDLES_H * 0.45
+    for i in range(count):
+        move = rng.uniform(-45, 45)
+        o, c = price, max(30, min(CANDLES_H - 20, price + move))
+        hi = max(o, c) + rng.uniform(15, 70)
+        lo = max(5, min(o, c) - rng.uniform(15, 70))
+        price = c
+        x = i * step + step / 2
+        cv.line((x, base - min(hi, CANDLES_H), x, base - lo), CANDLE, 3)
+        cv.rect((x - step * 0.22, base - max(o, c), x + step * 0.22, base - min(o, c)), CANDLE)
+
+
+# =========================================================
+# ساخت تصویر
+# =========================================================
+
+def render_calendar(events: list[dict]) -> tuple[bytes, tuple[int, int]]:
+    jalali, gregorian = persian_date_texts()
+    layout = compute_layout(max(len(events), 1))
+    cv = Canvas(WIDTH, layout.height)
+    spans = column_spans()
+
+    draw_top_area(cv, jalali, gregorian)
+    draw_table_header(cv, layout.table_top, spans)
 
     if events:
-        events = translate_events(events)
+        for i, event in enumerate(events):
+            draw_row(cv, i, layout.rows_top + i * (ROW_H + ROW_GAP), event, spans)
+    else:
+        cv.rrect((MARGIN, layout.rows_top, WIDTH - MARGIN, layout.rows_top + ROW_H), 18, fill=ROW_A)
+        cv.text((WIDTH / 2, layout.rows_top + ROW_H / 2),
+                "برای امروز رویداد اقتصادی ثبت نشده است", 40, NAVY)
 
-    image_file = draw_calendar_image(events)
+    draw_legend(cv, layout.legend_top, len(events))
+    draw_candles(cv, layout.height, seed=datetime.now(TEHRAN).strftime("%Y%m%d"))
+    return cv.export(), (WIDTH, layout.height)
 
-    send_to_telegram(image_file)
 
-    logging.info(
-        "Forex Factory_Fa daily bot completed"
+# =========================================================
+# تلگرام
+# =========================================================
+
+CAPTION = (
+    "تقویم اقتصادی روزانه فارکس | Forex Factory_Fa\n"
+    "ترجمه فارسی رویدادها | ساعت رسمی تهران"
+)
+
+
+def send_to_telegram(png: bytes, size: tuple[int, int]) -> None:
+    log.info("Sending daily calendar to Telegram...")
+    # محدودیت تلگرام برای عکس: مجموع طول و عرض حداکثر ۱۰۰۰۰ و حجم ۱۰ مگابایت
+    as_photo = sum(size) <= 10000 and len(png) < 10 * 1024 * 1024
+    method, field = ("sendPhoto", "photo") if as_photo else ("sendDocument", "document")
+
+    response = SESSION.post(
+        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
+        data={"chat_id": TELEGRAM_CHAT_ID, "caption": CAPTION},
+        files={field: ("forex_factory_fa.png", png, "image/png")},
+        timeout=90,
     )
+    response.raise_for_status()
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error: {result}")
+    log.info("Telegram message sent successfully (%s)", method)
+
+
+# =========================================================
+# اجرای اصلی
+# =========================================================
+
+def require_secrets():
+    missing = [n for n, v in (
+        ("GEMINI_API_KEY", GEMINI_API_KEY),
+        ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
+        ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
+    ) if not v]
+    if missing:
+        raise RuntimeError("Missing GitHub secret(s): " + ", ".join(missing))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--demo", action="store_true", help="استفاده از داده‌ی نمونه (بدون API)")
+    parser.add_argument("--preview", metavar="FILE", help="ذخیره‌ی تصویر در فایل و عدم ارسال به تلگرام")
+    args = parser.parse_args()
+
+    if not args.preview:
+        require_secrets()
+
+    log.info("Forex Factory_Fa daily bot started")
+    if args.demo:
+        events = demo_events()
+    else:
+        events = fetch_today_events()
+        if events:
+            translate_events(events)
+
+    png, size = render_calendar(events)
+
+    if args.preview:
+        Path(args.preview).write_bytes(png)
+        log.info("Preview saved to %s", args.preview)
+        return
+
+    send_to_telegram(png, size)
+    log.info("Forex Factory_Fa daily bot completed")
 
 
 if __name__ == "__main__":
